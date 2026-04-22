@@ -47,6 +47,16 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _safe_set_engine_memory_state(engine: VerlEngine, action: str) -> None:
+    try:
+        getattr(engine, action)()
+    except RuntimeError as exc:
+        if "There is no current event loop" in str(exc):
+            logger.warning("Skip SGLang engine %s because no event loop is available: %s", action, exc)
+            return
+        raise
+
+
 class FSDPSGLangShardingManager(BaseShardingManager):
     def __init__(
         self,
@@ -92,7 +102,7 @@ class FSDPSGLangShardingManager(BaseShardingManager):
         log_gpu_memory_usage("After state_dict() in sharding manager memory", logger=logger)
         # Copy, not share memory
         load_format = None if self.full_params else "dtensor"
-        self.inference_engine.resume_memory_occupation()
+        _safe_set_engine_memory_state(self.inference_engine, "resume_memory_occupation")
 
         self.inference_engine.update_weights_from_tensor([(k, v) for k, v in params.items()], load_format=None)
         log_gpu_memory_usage("After sync model weights in sharding manager", logger=logger)
@@ -114,7 +124,7 @@ class FSDPSGLangShardingManager(BaseShardingManager):
 
     def __exit__(self, exc_type, exc_value, traceback):
         log_gpu_memory_usage("Before SGLang offload in sharding manager", logger=logger)
-        self.inference_engine.release_memory_occupation()
+        _safe_set_engine_memory_state(self.inference_engine, "release_memory_occupation")
         log_gpu_memory_usage("After SGLang offload in sharding manager", logger=logger)
 
         # self.module.to('cuda')

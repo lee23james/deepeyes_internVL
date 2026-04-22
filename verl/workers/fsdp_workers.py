@@ -32,6 +32,7 @@ from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.checkpoint.fsdp_checkpoint_manager import FSDPCheckpointManager
+from verl.utils.checkpoint.local_checkpoint_manager import LocalCheckpointManager
 from verl.utils.debug import log_gpu_memory_usage
 from verl.utils.flops_counter import FlopsCounter
 from verl.utils.fs import copy_to_local
@@ -46,10 +47,29 @@ from verl.utils.fsdp_utils import (
 )
 from verl.utils.import_utils import import_external_libs
 from verl.utils.model import compute_position_id_with_mask
+from verl.workers.sharding_manager.base import BaseShardingManager
 from verl.workers.sharding_manager.fsdp_ulysses import FSDPUlyssesShardingManager
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+def _can_use_flash_attention_2():
+    try:
+        from transformers.utils import is_flash_attn_2_available
+
+        if not is_flash_attn_2_available():
+            return False
+        from flash_attn.bert_padding import pad_input  # noqa: F401
+
+        return True
+    except Exception as exc:
+        logger.warning("flash_attention_2 is unavailable, falling back to eager attention: %s", exc)
+        return False
+
+
+def _get_attn_implementation():
+    return "flash_attention_2" if _can_use_flash_attention_2() else "eager"
 
 
 def create_device_mesh(world_size, fsdp_size):
@@ -90,6 +110,9 @@ class ActorRolloutRefWorker(Worker):
 
         # build device mesh for FSDP
         world_size = torch.distributed.get_world_size()
+        self.use_fsdp = not bool(self.config.model.get("disable_fsdp", False))
+        if not self.use_fsdp and world_size != 1:
+            raise ValueError("actor_rollout_ref.model.disable_fsdp=True only supports single-GPU debug runs.")
         # TODO(sgm): support FSDP hybrid shard for larger model
         self.device_mesh = create_device_mesh(world_size=world_size, fsdp_size=self.config.actor.fsdp_config.fsdp_size)
 
@@ -102,7 +125,11 @@ class ActorRolloutRefWorker(Worker):
                 "cuda", mesh_shape=(dp, self.ulysses_sequence_parallel_size), mesh_dim_names=["dp", "sp"]
             )
 
-        self.ulysses_sharding_manager = FSDPUlyssesShardingManager(self.ulysses_device_mesh)
+        if not self.use_fsdp and self.ulysses_sequence_parallel_size > 1:
+            raise ValueError("actor_rollout_ref.model.disable_fsdp=True does not support Ulysses SP > 1.")
+        self.ulysses_sharding_manager = (
+            FSDPUlyssesShardingManager(self.ulysses_device_mesh) if self.use_fsdp else BaseShardingManager()
+        )
 
         self.role = role
         assert self.role in ["actor", "rollout", "ref", "actor_rollout", "actor_rollout_ref"]
@@ -119,6 +146,11 @@ class ActorRolloutRefWorker(Worker):
         elif self._is_ref:
             # TODO: it seems that manual offload is slowly than FSDP offload
             self._is_offload_param = self.config.ref.fsdp_config.get("param_offload", False)
+
+        if not self.use_fsdp and (self._is_offload_param or self._is_offload_optimizer):
+            logger.warning("disable_fsdp=True forces param_offload/optimizer_offload to False")
+            self._is_offload_param = False
+            self._is_offload_optimizer = False
 
         # normalize config
         if self._is_actor:
@@ -191,6 +223,21 @@ class ActorRolloutRefWorker(Worker):
         actor_model_config = AutoConfig.from_pretrained(local_path, trust_remote_code=trust_remote_code)
 
         self.generation_config = get_generation_config(local_path, trust_remote_code=trust_remote_code)
+        if self.generation_config is not None:
+            eos_token_id = self.generation_config.eos_token_id
+            if eos_token_id is None:
+                eos_token_id = self.tokenizer.eos_token_id
+            elif isinstance(eos_token_id, tuple):
+                eos_token_id = list(eos_token_id)
+
+            pad_token_id = self.generation_config.pad_token_id
+            if pad_token_id is None:
+                pad_token_id = self.tokenizer.pad_token_id
+            if isinstance(pad_token_id, (list, tuple)):
+                pad_token_id = pad_token_id[0] if len(pad_token_id) > 0 else self.tokenizer.pad_token_id
+
+            self.generation_config.eos_token_id = eos_token_id
+            self.generation_config.pad_token_id = pad_token_id
 
         override_config_kwargs = {
             "bos_token_id": self.tokenizer.bos_token_id,
@@ -218,7 +265,7 @@ class ActorRolloutRefWorker(Worker):
                 pretrained_model_name_or_path=local_path,
                 torch_dtype=torch_dtype,
                 config=actor_model_config,
-                attn_implementation="flash_attention_2",
+                attn_implementation=_get_attn_implementation(),
                 trust_remote_code=trust_remote_code,
             )
 
@@ -236,6 +283,16 @@ class ActorRolloutRefWorker(Worker):
             # some parameters may not in torch_dtype. TODO(zhangchi.usc1992) remove this after we switch to fsdp2
             actor_module.to(torch_dtype)
 
+            if getattr(actor_model_config, "model_type", None) == "internvl_chat":
+                actor_module.img_context_token_id = self.tokenizer.convert_tokens_to_ids("<IMG_CONTEXT>")
+                if self.config.model.get("freeze_vision_tower", False):
+                    if hasattr(actor_module, "vision_model") and actor_module.vision_model is not None:
+                        actor_module.vision_model.requires_grad_(False)
+                    if hasattr(actor_module, "mlp1") and actor_module.mlp1 is not None:
+                        actor_module.mlp1.requires_grad_(False)
+                    if self.rank == 0:
+                        print("Freeze InternVL vision tower for debug training")
+
             if enable_gradient_checkpointing:
                 actor_module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         torch.distributed.barrier()
@@ -244,6 +301,48 @@ class ActorRolloutRefWorker(Worker):
             print_model_size(actor_module)
 
         log_gpu_memory_usage("After init from HF AutoModel", logger=logger)
+
+        if not self.use_fsdp:
+            actor_module.to(torch.cuda.current_device())
+            log_gpu_memory_usage("After Actor plain init", logger=logger)
+
+            # TODO: add more optimizer args into config
+            if role == "actor" and optim_config is not None:
+                from verl.utils.torch_functional import get_constant_schedule_with_warmup, get_cosine_schedule_with_warmup
+
+                trainable_params = [param for param in actor_module.parameters() if param.requires_grad]
+                actor_optimizer = optim.AdamW(
+                    trainable_params,
+                    lr=optim_config.lr,
+                    betas=optim_config.get("betas", (0.9, 0.999)),
+                    weight_decay=optim_config.get("weight_decay", 1e-2),
+                )
+
+                total_steps = optim_config.get("total_training_steps", 0)
+                num_warmup_steps = int(optim_config.get("lr_warmup_steps", -1))
+                warmup_style = optim_config.get("warmup_style", "constant")
+                if num_warmup_steps < 0:
+                    num_warmup_steps_ratio = optim_config.get("lr_warmup_steps_ratio", 0.0)
+                    num_warmup_steps = int(num_warmup_steps_ratio * total_steps)
+
+                print(f"Total steps: {total_steps}, num_warmup_steps: {num_warmup_steps}")
+
+                if warmup_style == "constant":
+                    actor_lr_scheduler = get_constant_schedule_with_warmup(
+                        optimizer=actor_optimizer, num_warmup_steps=num_warmup_steps
+                    )
+                elif warmup_style == "cosine":
+                    actor_lr_scheduler = get_cosine_schedule_with_warmup(
+                        optimizer=actor_optimizer, num_warmup_steps=num_warmup_steps, num_training_steps=total_steps
+                    )
+                else:
+                    raise NotImplementedError(f"Warmup style {warmup_style} is not supported")
+            else:
+                actor_optimizer = None
+                actor_lr_scheduler = None
+
+            log_gpu_memory_usage("After actor optimizer init", logger=logger)
+            return actor_module, actor_optimizer, actor_lr_scheduler, actor_model_config
 
         # We wrap FSDP for rollout as well
         mixed_precision_config = fsdp_config.get("mixed_precision", None)
@@ -338,9 +437,10 @@ class ActorRolloutRefWorker(Worker):
         )
         rollout_device_mesh = init_device_mesh("cuda", mesh_shape=(dp, infer_tp), mesh_dim_names=["dp", "infer_tp"])
         rollout_name = self.config.rollout.name
+        if not self.use_fsdp and rollout_name != "hf":
+            raise NotImplementedError("disable_fsdp=True currently only supports actor_rollout_ref.rollout.name=hf")
         if rollout_name == "hf":
             from verl.workers.rollout import HFRollout
-            from verl.workers.sharding_manager import BaseShardingManager
 
             rollout = HFRollout(module=self.actor_module_fsdp, config=self.config.rollout)
             rollout_sharding_manager = BaseShardingManager()
@@ -451,7 +551,7 @@ class ActorRolloutRefWorker(Worker):
             )
 
             # get the original unwrapped module
-            self.actor_module = self.actor_module_fsdp._fsdp_wrapped_module
+            self.actor_module = self.actor_module_fsdp._fsdp_wrapped_module if self.use_fsdp else self.actor_module_fsdp
 
             if self._is_offload_optimizer:
                 offload_fsdp_optimizer(optimizer=self.actor_optimizer)
@@ -488,7 +588,8 @@ class ActorRolloutRefWorker(Worker):
 
         if self._is_actor:
             self.flops_counter = FlopsCounter(self.actor_model_config)
-            self.checkpoint_manager = FSDPCheckpointManager(
+            checkpoint_manager_cls = FSDPCheckpointManager if self.use_fsdp else LocalCheckpointManager
+            self.checkpoint_manager = checkpoint_manager_cls(
                 model=self.actor_module_fsdp,
                 optimizer=self.actor.actor_optimizer,
                 lr_scheduler=self.actor_lr_scheduler,
@@ -602,7 +703,7 @@ class ActorRolloutRefWorker(Worker):
 
         # https://pytorch.org/docs/stable/notes/fsdp.html#fsdp-notes
         # unshard the root FSDP module
-        if self.world_size > 1:
+        if self.use_fsdp and self.world_size > 1:
             self.actor.actor_module._handle.reshard(True)
 
         if self._is_offload_param:
@@ -632,7 +733,7 @@ class ActorRolloutRefWorker(Worker):
 
         # https://pytorch.org/docs/stable/notes/fsdp.html#fsdp-notes
         # unshard the root FSDP module
-        if self.world_size > 1:
+        if self.use_fsdp and self.world_size > 1:
             self.ref_policy.actor_module._handle.reshard(True)
 
         return output
@@ -769,7 +870,7 @@ class CriticWorker(Worker):
                 pretrained_model_name_or_path=local_path,
                 torch_dtype=torch_dtype,
                 config=critic_model_config,
-                attn_implementation="flash_attention_2",
+                attn_implementation=_get_attn_implementation(),
                 trust_remote_code=trust_remote_code,
             )
 
@@ -1052,7 +1153,7 @@ class RewardModelWorker(Worker):
                 pretrained_model_name_or_path=local_path,
                 config=model_config,
                 torch_dtype=torch.bfloat16,
-                attn_implementation="flash_attention_2",
+                attn_implementation=_get_attn_implementation(),
                 trust_remote_code=trust_remote_code,
             )
 

@@ -12,19 +12,58 @@ openai_api_base_list = [
     # "http://10.39.3.123:18901/v1",
     os.environ.get("LLM_AS_A_JUDGE_BASE", "http://10.39.3.123:18901/v1"),
 ]
+DEBUG_LOCAL_REWARD = os.environ.get("DEEPEYES_DEBUG_LOCAL_REWARD", "0") == "1"
+MODEL_DISCOVERY_TIMEOUT = float(os.environ.get("DEEPEYES_JUDGE_DISCOVERY_TIMEOUT", "3"))
+JUDGE_TIMEOUT = float(os.environ.get("DEEPEYES_JUDGE_TIMEOUT", "30"))
 
-client_list = []
-for api_base in openai_api_base_list:
-    client = OpenAI(
-        api_key=openai_api_key,
-        base_url=api_base,
-    )
-    client_list.append(client)
-model_name_list = []
-for client in client_list:
-    response = requests.get(f"{api_base}/models")
-    models = response.json()
-    model_name_list.append(models['data'][0]['id'])
+
+def _normalize_text(text: str) -> str:
+    text = text.lower().strip()
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"[^0-9a-z\u4e00-\u9fff./:%+-]+", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def _heuristic_match(prediction: str, ground_truth: str) -> float:
+    pred = _normalize_text(prediction)
+    gold = _normalize_text(ground_truth)
+    if not pred or not gold:
+        return 0.0
+    if pred == gold:
+        return 1.0
+    if len(pred) >= 3 and pred in gold:
+        return 1.0
+    if len(gold) >= 3 and gold in pred:
+        return 1.0
+    return 0.0
+
+
+def _init_judge_clients():
+    clients = []
+    model_names = []
+    for api_base in openai_api_base_list:
+        try:
+            response = requests.get(f"{api_base}/models", timeout=MODEL_DISCOVERY_TIMEOUT)
+            response.raise_for_status()
+            models = response.json()
+            model_name = models["data"][0]["id"]
+        except Exception as exc:
+            print(f" [WARNING reward] judge discovery failed for {api_base}: {exc}")
+            continue
+
+        clients.append(
+            OpenAI(
+                api_key=openai_api_key,
+                base_url=api_base,
+                timeout=JUDGE_TIMEOUT,
+            )
+        )
+        model_names.append(model_name)
+    return clients, model_names
+
+
+client_list, model_name_list = _init_judge_clients()
 
 
 
@@ -219,38 +258,44 @@ def compute_score(predict_str: str, ground_truth: str, extra_info=None) -> float
     question_text = extra_info['question']
     full_prompt = get_prompt(answer_text, ground_truth, question_text)
 
-    client_idx = random.randint(0, len(client_list) - 1)
-    client = client_list[client_idx]
-    model_name = model_name_list[client_idx]
-
-    chat_response = client.chat.completions.create(
-        model=model_name,
-        messages=[
-            {"role": "system", "content": "You are a helpful assistant."},
-            {"role": "user", "content": full_prompt},
-        ],
-        seed = random.randint(0, 1000000),
-        temperature=0.3,
-    )
-    response = chat_response.choices[0].message.content.strip()
-    # print(response)
-    if 'Judgement:' in response:
-        response = response.split('Judgement:')[-1].strip()
-        if '1' in response:
-            acc_reward = 1.0
-        elif '0' in response:
-            acc_reward = 0.0
-        else:
-            print(f' [WARNING] resp format error {response=}')
-            acc_reward = 0.0
+    if DEBUG_LOCAL_REWARD or not client_list or not model_name_list:
+        acc_reward = _heuristic_match(answer_text, ground_truth)
     else:
-        if response == '1':
-            acc_reward = 1.0
-        elif response == '0':
-            acc_reward = 0.0
-        else:
-            print(f' [WARNING] resp format error {response=}')
-            acc_reward = 0.0
+        client_idx = random.randint(0, len(client_list) - 1)
+        client = client_list[client_idx]
+        model_name = model_name_list[client_idx]
+
+        try:
+            chat_response = client.chat.completions.create(
+                model=model_name,
+                messages=[
+                    {"role": "system", "content": "You are a helpful assistant."},
+                    {"role": "user", "content": full_prompt},
+                ],
+                seed=random.randint(0, 1000000),
+                temperature=0.3,
+            )
+            response = chat_response.choices[0].message.content.strip()
+            if 'Judgement:' in response:
+                response = response.split('Judgement:')[-1].strip()
+                if '1' in response:
+                    acc_reward = 1.0
+                elif '0' in response:
+                    acc_reward = 0.0
+                else:
+                    print(f' [WARNING] resp format error {response=}')
+                    acc_reward = 0.0
+            else:
+                if response == '1':
+                    acc_reward = 1.0
+                elif response == '0':
+                    acc_reward = 0.0
+                else:
+                    print(f' [WARNING] resp format error {response=}')
+                    acc_reward = 0.0
+        except Exception as exc:
+            print(f" [WARNING reward] judge request failed, fallback to heuristic reward: {exc}")
+            acc_reward = _heuristic_match(answer_text, ground_truth)
 
     # Penalize for model trying to predict longer answer to hack llm-as-judge
     if len(answer_text) >= 1000:

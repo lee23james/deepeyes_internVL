@@ -21,7 +21,6 @@ import os
 from typing import Tuple
 
 import torch
-from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
@@ -40,6 +39,13 @@ __all__ = ["DataParallelPPOActor"]
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
+try:
+    from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
+
+    _FLASH_ATTN_BERT_PADDING_AVAILABLE = True
+except ImportError:
+    _FLASH_ATTN_BERT_PADDING_AVAILABLE = False
+
 
 class DataParallelPPOActor(BasePPOActor):
     def __init__(self, config, actor_module: nn.Module, actor_optimizer: torch.optim.Optimizer = None):
@@ -48,6 +54,8 @@ class DataParallelPPOActor(BasePPOActor):
         self.actor_module = actor_module
         self.actor_optimizer = actor_optimizer
         self.use_remove_padding = self.config.get("use_remove_padding", False)
+        if self.use_remove_padding and not _FLASH_ATTN_BERT_PADDING_AVAILABLE:
+            raise RuntimeError("flash_attn.bert_padding is required when actor.use_remove_padding=True")
         print(f"Actor use_remove_padding={self.use_remove_padding}")
         self.ulysses_sequence_parallel_size = self.config.ulysses_sequence_parallel_size
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
@@ -80,6 +88,18 @@ class DataParallelPPOActor(BasePPOActor):
             attention_mask = micro_batch["attention_mask"]
             position_ids = micro_batch["position_ids"]
             entropy = None
+            model_type = getattr(getattr(self.actor_module, "config", None), "model_type", None)
+            if multi_modal_inputs:
+                for key, value in list(multi_modal_inputs.items()):
+                    if torch.is_tensor(value):
+                        multi_modal_inputs[key] = value.to(input_ids.device)
+                if model_type == "internvl_chat" and "pixel_values" in multi_modal_inputs:
+                    target_dtype = (
+                        torch.get_autocast_gpu_dtype()
+                        if torch.is_autocast_enabled()
+                        else self.actor_module.vision_model.embeddings.patch_embedding.weight.dtype
+                    )
+                    multi_modal_inputs["pixel_values"] = multi_modal_inputs["pixel_values"].to(dtype=target_dtype)
             if position_ids.dim() == 3:  # qwen2vl mrope
                 position_ids = position_ids.transpose(0, 1)  # (bsz, 3, seqlen) -> (3, bsz, seqlen)
 

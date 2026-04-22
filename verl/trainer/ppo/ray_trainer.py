@@ -320,6 +320,23 @@ class RayPPOTrainer:
         self._validate_config()
         self._create_dataloader()
 
+    def _generation_non_tensor_batch_keys(self, has_multi_modal_inputs: bool) -> list[str]:
+        keys = ["raw_prompt_ids"]
+        if not has_multi_modal_inputs:
+            return keys
+
+        keys.append("multi_modal_inputs")
+
+        # HFRollout only consumes tokenized multimodal tensors. Avoid shipping PIL images
+        # and raw multimodal payloads through Ray for real datasets unless the rollout/agent
+        # path explicitly needs them.
+        rollout_name = self.config.actor_rollout_ref.rollout.name
+        agent_active = self.config.actor_rollout_ref.rollout.agent.activate_agent
+        if rollout_name != "hf" or agent_active:
+            keys.extend(["multi_modal_data", "origin_multi_modal_data"])
+
+        return keys
+
     def _validate_config(self):
         config = self.config
         # number of GPUs total
@@ -460,6 +477,8 @@ class RayPPOTrainer:
     def _create_dataloader(self):
         # TODO: we have to make sure the batch size is divisible by the dp size
         from verl.utils.import_utils import load_extern_type
+        train_num_workers = self.config.data.get("num_workers", 8)
+        val_num_workers = self.config.data.get("val_num_workers", train_num_workers)
 
         if "custom_cls" in self.config.data and self.config.data.custom_cls.get("path", None) is not None:
             dataset_cls = load_extern_type(self.config.data.custom_cls.path, self.config.data.custom_cls.name)
@@ -489,7 +508,7 @@ class RayPPOTrainer:
         self.train_dataloader = StatefulDataLoader(
             dataset=self.train_dataset,
             batch_size=self.config.data.get("gen_batch_size", self.config.data.train_batch_size),
-            num_workers=8,
+            num_workers=train_num_workers,
             drop_last=True,
             collate_fn=collate_fn,
             sampler=sampler,
@@ -506,7 +525,7 @@ class RayPPOTrainer:
             # Validation datasets are sent to inference engines as a whole batch,
             # which will schedule the memory themselves.
             batch_size=len(self.val_dataset),
-            num_workers=8,
+            num_workers=val_num_workers,
             shuffle=False,
             drop_last=False,
             collate_fn=collate_fn,
@@ -588,12 +607,15 @@ class RayPPOTrainer:
             if "multi_modal_inputs" in test_batch.non_tensor_batch.keys():
                 test_gen_batch = test_batch.pop(
                     batch_keys=['input_ids', 'attention_mask', 'position_ids'],
-                    non_tensor_batch_keys=['raw_prompt_ids', 'multi_modal_data', 'origin_multi_modal_data', 'multi_modal_inputs'],
+                    non_tensor_batch_keys=self._generation_non_tensor_batch_keys(has_multi_modal_inputs=True),
                 )
+                for key in ["multi_modal_data", "origin_multi_modal_data", "multi_modal_inputs"]:
+                    if key in test_gen_batch.non_tensor_batch:
+                        test_batch.non_tensor_batch[key] = test_gen_batch.non_tensor_batch[key]
             else:
                 test_gen_batch = test_batch.pop(
                     batch_keys=["input_ids", "attention_mask", "position_ids"],
-                    non_tensor_batch_keys=["raw_prompt_ids"],
+                    non_tensor_batch_keys=self._generation_non_tensor_batch_keys(has_multi_modal_inputs=False),
                 )
 
             if 'raw_prompt' in test_batch.non_tensor_batch.keys():
@@ -924,12 +946,15 @@ class RayPPOTrainer:
                 if "multi_modal_inputs" in batch.non_tensor_batch.keys():
                     gen_batch = batch.pop(
                         batch_keys=['input_ids', 'attention_mask', 'position_ids'],
-                        non_tensor_batch_keys=['raw_prompt_ids', 'multi_modal_data', 'origin_multi_modal_data', 'multi_modal_inputs'],
+                        non_tensor_batch_keys=self._generation_non_tensor_batch_keys(has_multi_modal_inputs=True),
                     )
+                    for key in ["multi_modal_data", "origin_multi_modal_data", "multi_modal_inputs"]:
+                        if key in gen_batch.non_tensor_batch:
+                            batch.non_tensor_batch[key] = gen_batch.non_tensor_batch[key]
                 else:
                     gen_batch = batch.pop(
                         batch_keys=["input_ids", "attention_mask", "position_ids"],
-                        non_tensor_batch_keys=["raw_prompt_ids"],
+                        non_tensor_batch_keys=self._generation_non_tensor_batch_keys(has_multi_modal_inputs=False),
                     )
 
                 if 'raw_prompt' in batch.non_tensor_batch.keys():

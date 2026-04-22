@@ -56,6 +56,16 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _safe_set_engine_memory_state(engine, action: str) -> None:
+    try:
+        getattr(engine, action)()
+    except RuntimeError as exc:
+        if "There is no current event loop" in str(exc):
+            logger.warning("Skip SGLang engine %s because no event loop is available: %s", action, exc)
+            return
+        raise
+
+
 # NOTE(sgm): add for verl. We can optimize it by making the dataloader yield List[int] without padding.
 def _pre_process_inputs(pad_token_id, prompt_token_ids: torch.Tensor) -> list[int]:
     # remove the left padding in the prompt token_id
@@ -178,6 +188,8 @@ class SGLangRollout(BaseRollout):
             gpu_id_step=1,
             load_format=load_format,
             dist_init_addr=dist_init_addr,
+            attention_backend="torch_native",
+            disable_custom_all_reduce=True,
             nnodes=nnodes,
             # NOTE(Chenyang): if you want to debug the sglang engine
             # please set the following parameters
@@ -188,8 +200,7 @@ class SGLangRollout(BaseRollout):
             # max_running_requests=1,
         )
 
-        # offload
-        self.inference_engine.release_memory_occupation()
+        _safe_set_engine_memory_state(self.inference_engine, "release_memory_occupation")
 
         kwargs = dict(
             n=1,
@@ -314,14 +325,14 @@ class SGLangRollout(BaseRollout):
             response = pad_sequence_to_length(response, self.config.response_length, self.pad_token_id)
             # log_probs = pad_sequence_to_length(log_probs, self.config.response_length, self.pad_token_id)
         if self.config.n > 1 and do_sample:
+            original_batch_size = batch_size
             idx = idx.repeat_interleave(self.config.n, dim=0)
             attention_mask = attention_mask.repeat_interleave(self.config.n, dim=0)
             position_ids = position_ids.repeat_interleave(self.config.n, dim=0)
             batch_size = batch_size * self.config.n
-            if "multi_modal_inputs" in non_tensor_batch.keys():
-                non_tensor_batch["multi_modal_inputs"] = np.repeat(
-                    non_tensor_batch["multi_modal_inputs"], self.config.n, axis=0
-                )
+            for key, value in list(non_tensor_batch.items()):
+                if hasattr(value, "shape") and len(value.shape) > 0 and value.shape[0] == original_batch_size:
+                    non_tensor_batch[key] = np.repeat(value, self.config.n, axis=0)
         seq = torch.cat([idx, response], dim=-1)
 
         response_length = response.size(1)

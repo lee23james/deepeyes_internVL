@@ -30,6 +30,17 @@ from torch.distributed.fsdp.wrap import size_based_auto_wrap_policy, transformer
 from transformers.trainer_pt_utils import get_module_class_from_name
 
 
+def _find_module_class_by_name(module: nn.Module, class_name: str):
+    transformer_cls = get_module_class_from_name(module, class_name)
+    if transformer_cls is not None:
+        return transformer_cls
+
+    for child in module.modules():
+        if child.__class__.__name__ == class_name:
+            return child.__class__
+    return None
+
+
 def init_fn(x: torch.nn.Module):
     if torch.distributed.get_rank() != 0:
         x = x.to_empty(device=torch.cuda.current_device(), recurse=False)
@@ -97,11 +108,12 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False):
     elif fsdp_transformer_layer_cls_to_wrap is not None:
         transformer_cls_to_wrap = set()
         for layer_class in fsdp_transformer_layer_cls_to_wrap:
-            transformer_cls = get_module_class_from_name(module, layer_class)
-            if transformer_cls is None:
-                raise Exception("Could not find the transformer layer class to wrap in the model.")
-            else:
+            transformer_cls = _find_module_class_by_name(module, layer_class)
+            if transformer_cls is not None:
                 transformer_cls_to_wrap.add(transformer_cls)
+
+        if not transformer_cls_to_wrap:
+            raise Exception("Could not find the transformer layer class to wrap in the model.")
 
         transformer_policy = functools.partial(
             transformer_auto_wrap_policy,

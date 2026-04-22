@@ -26,7 +26,6 @@ from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
     GenerationConfig,
-    MistralForSequenceClassification,
     PretrainedConfig,
 )
 
@@ -318,6 +317,8 @@ def _load_hf_model(config, model_config, is_value_model, local_cache_path):
         warnings.simplefilter("ignore")
         # TODO: to find a better way to load mistral7b-rm lm_head
         if "mistral7b-rm" in config.model.path:
+            from transformers import MistralForSequenceClassification
+
             model = MistralForSequenceClassification.from_pretrained(
                 local_model_path,
                 torch_dtype="auto",

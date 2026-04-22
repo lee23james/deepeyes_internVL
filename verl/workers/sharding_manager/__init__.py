@@ -12,18 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from verl.utils.import_utils import (
-    is_megatron_core_available,
-    is_sglang_available,
-    is_vllm_available,
-)
+from verl.utils.import_utils import is_megatron_core_available
 
 from .base import BaseShardingManager
 from .fsdp_ulysses import FSDPUlyssesShardingManager
 
-if is_vllm_available():
+# `find_spec("vllm")` can return true even when the installed extension cannot be
+# imported with the current torch/CUDA ABI. Keep the package import resilient so
+# non-vLLM backends such as SGLang still work.
+try:
     from .fsdp_vllm import FSDPVLLMShardingManager
-else:
+except Exception:
     FSDPVLLMShardingManager = None
 
 # NOTE(linjunrong): Due to recent fp8 support in SGLang. Now importing any symbol relate to SGLang's model_runner would check CUDA device capability.

@@ -27,6 +27,7 @@ from transformers import PreTrainedTokenizer, ProcessorMixin
 
 import verl.utils.torch_functional as verl_F
 from verl.utils.model import compute_position_id_with_mask
+from verl.utils.dataset.internvl_utils import build_internvl_inputs, is_internvl_model
 
 
 def collate_fn(data_list: list[dict]) -> dict:
@@ -69,6 +70,8 @@ class RLHFDataset(Dataset):
         self.tokenizer = tokenizer
         self.processor = processor
         self.config = config
+        self.model_name_or_path = getattr(tokenizer, "name_or_path", "")
+        self.is_internvl = bool(self.model_name_or_path) and processor is None and is_internvl_model(self.model_name_or_path)
 
         self.cache_dir = os.path.expanduser(config.get("cache_dir", "~/.cache/verl/rlhf"))
         self.prompt_key = config.get("prompt_key", "prompt")
@@ -158,7 +161,35 @@ class RLHFDataset(Dataset):
         messages = self._build_messages(row_dict)
         model_inputs = {}
 
-        if self.processor is not None:
+        if self.is_internvl:
+            from verl.utils.dataset.vision_utils import process_image, process_raw_image, process_video
+
+            multi_modal_data = {}
+            origin_multi_modal_data = {}
+
+            images = None
+            if self.image_key in row_dict:
+                origin_images = [process_raw_image(image) for image in row_dict.get(self.image_key)]
+                images = [process_image(image) for image in row_dict.pop(self.image_key)]
+                multi_modal_data["image"] = images
+                origin_multi_modal_data["image"] = origin_images
+
+            if self.video_key in row_dict:
+                videos = [process_video(video) for video in row_dict.pop(self.video_key)]
+                multi_modal_data["video"] = [video.numpy() for video in videos]
+                raise NotImplementedError("InternVL RL dataset path does not support video inputs yet.")
+
+            model_inputs = build_internvl_inputs(self.model_name_or_path, self.tokenizer, messages, images or [])
+            raw_prompt = model_inputs.pop("prompt")
+            input_ids = model_inputs.pop("input_ids")
+            attention_mask = model_inputs.pop("attention_mask")
+
+            # There's a trap here, multi_modal_inputs has to be a dict, not BatchFeature
+            row_dict["origin_multi_modal_data"] = origin_multi_modal_data
+            row_dict["multi_modal_data"] = multi_modal_data
+            row_dict["multi_modal_inputs"] = dict(model_inputs)
+
+        elif self.processor is not None:
             from verl.utils.dataset.vision_utils import process_image, process_raw_image, process_video
 
             raw_prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
@@ -186,7 +217,7 @@ class RLHFDataset(Dataset):
                 model_inputs.pop("second_per_grid_ts")
 
             # There's a trap here, multi_modal_inputs has to be a dict, not BatchFeature
-            row_dict['origin_multi_modal_data'] = origin_multi_modal_data
+            row_dict["origin_multi_modal_data"] = origin_multi_modal_data
             row_dict["multi_modal_data"] = multi_modal_data
             row_dict["multi_modal_inputs"] = dict(model_inputs)
 
@@ -229,7 +260,10 @@ class RLHFDataset(Dataset):
         row_dict["attention_mask"] = attention_mask[0]
         row_dict["position_ids"] = position_ids[0]
 
-        raw_prompt_ids = self.tokenizer.encode(raw_prompt, add_special_tokens=False)
+        if self.is_internvl:
+            raw_prompt_ids = input_ids[0][attention_mask[0].bool()].tolist()
+        else:
+            raw_prompt_ids = self.tokenizer.encode(raw_prompt, add_special_tokens=False)
         if len(raw_prompt_ids) > self.max_prompt_length:
             if self.truncation == "left":
                 raw_prompt_ids = raw_prompt_ids[-self.max_prompt_length :]
